@@ -20,7 +20,7 @@ async function all(path:string,base=URL,key=KEY,token=KEY){
  const result=[];for(let offset=0;offset<50000;offset+=500){const rows=await get(base,key,token,"/rest/v1/"+path+(path.includes("?")?"&":"?")+"limit=500&offset="+offset);result.push(...rows);if(rows.length<500)return result}
  throw new Failure("Demasiados registros. Reduce el período.");
 }
-async function admin(token:string){need(token,"Inicia sesión.",401);const u=await get(URL,KEY,token,"/auth/v1/user");const a=(await db("staff_accounts?select=id,display_name,role,is_active&id=eq."+eq(u.id)))[0];need(a?.is_active&&a.role==="admin","Acceso exclusivo del administrador.",403);return a}
+async function admin(token:string){need(/^[a-f0-9]{64}$/.test(token),"Inicia sesión.",401);const digest=await hash(token);const s=(await db("promo_admin_sessions?select=admin_id&token_hash=eq."+digest+"&expires_at=gt."+eq(new Date().toISOString())))[0];need(s,"La sesión de administrador ha vencido.",401);const a=(await db("promo_admin_accounts?select=id,username,display_name,active&id=eq."+eq(s.admin_id)))[0];need(a?.active,"Acceso exclusivo del administrador.",403);return a}
 async function person(token:string){need(/^[a-f0-9]{64}$/.test(token),"Inicia sesión.",401);const digest=await hash(token);const s=(await db("promo_sessions?select=person_id&token_hash=eq."+digest+"&expires_at=gt."+eq(new Date().toISOString())))[0];need(s,"La sesión ha vencido.",401);const p=(await db("promo_people?select="+profileFields+"&id=eq."+eq(s.person_id)))[0];need(p&&p.status!=="disabled","Cuenta deshabilitada.",403);return p}
 const username=(x:unknown)=>String(x??"").trim().toLowerCase();
 const str=(x:unknown,max=250)=>String(x??"").trim().slice(0,max);
@@ -42,6 +42,10 @@ Deno.serve(async req=>{
   await rpc("promo_register",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password});
   await audit("Registro público","Alta pendiente",u);return json({ok:true});
  }
+ if(action==="admin_login"){
+  await throttle("admin-login:"+ip,30);const u=username(d.username);need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario o contraseña incorrectos.",401);
+  const t=await rpc("promo_admin_login",{p_username:u,p_password:String(d.password??"")});need(t,"Usuario o contraseña incorrectos.",401);return json({token:t});
+ }
  if(action==="login"){
   await throttle("login:"+ip,50);const u=username(d.username);need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario o contraseña incorrectos.",401);
   const t=await rpc("promo_login",{p_username:u,p_password:String(d.password??"")});need(t,"Usuario o contraseña incorrectos.",401);return json({token:t});
@@ -57,7 +61,9 @@ Deno.serve(async req=>{
   if(action==="claim"){await rpc("promo_claim",{p_id:p.id,p_gift:d.id});await audit(p.username,"Solicitud de regalo",String(d.id));return json({ok:true})}
   throw new Failure("Acción no autorizada.",403)
  }
+ need(d.mode==="admin","Acceso no autorizado.",403);
  const a=await admin(token), actor=a.display_name;
+ if(action==="logout"){await db("promo_admin_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
  if(action==="data"){
   const [rules,people,sales,gifts,rewards,logs]=await Promise.all([rule(),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200")]);
   return json({profile:a,rules,people,sales,gifts,rewards,logs});
