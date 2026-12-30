@@ -61,3 +61,27 @@
 .wizard-summary{border:1px solid #e5e8ef;border-radius:11px;padding:14px;background:#f9fafc;display:flex;flex-direction:column;gap:9px}
 .wizard-summary>div{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}.wizard-summary>div span{font-size:12px;color:#667085}.wizard-summary>div:first-child b{font-size:15px}.wizard-summary>div .pill{color:#247a53}
 @media(max-width:650px){.auth-form.registration-mode{padding:22px 16px}.wizard-progress{padding-top:5px;padding-bottom:15px}.wizard-node small{font-size:11px}.wizard-node span{width:32px;height:32px}.wizard-node:not(:last-child)::after{top:16px}.wizard-title h3{font-size:20px}.wizard-step{gap:12px}.wizard-actions .secondary{min-width:86px;padding:11px}.wizard-actions .primary{min-height:46px}.wizard-step .form-grid{grid-template-columns:1fr}}
+
+
+/* Cámara de INE a pantalla completa, con recorte alineado a la guía. */
+body.ine-camera-open{overflow:hidden;overscroll-behavior:none}
+#ineCameraPanel{position:fixed;inset:0;margin:0;padding:0;border:0;border-radius:0;width:100%;max-width:none;height:100vh;height:100dvh;max-height:none;overflow:hidden;background:#0b1019;color:#fff;box-shadow:none;z-index:99999;overscroll-behavior:contain;display:grid;grid-template-rows:auto minmax(0,1fr) auto}
+#ineCameraPanel::backdrop{background:#0b1019;backdrop-filter:none}
+#ineCameraPanel[hidden]{display:none!important}
+.ine-scan-header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:calc(12px + env(safe-area-inset-top,0px)) calc(18px + env(safe-area-inset-right,0px)) 12px calc(18px + env(safe-area-inset-left,0px));background:#111825}
+.ine-scan-eyebrow{display:block;font-size:10px;letter-spacing:.16em;font-weight:700;color:#c6cbd6;margin-bottom:3px}
+.ine-scan-header h2{font-size:clamp(18px,4vw,24px);line-height:1.2;margin:0;color:#fff;letter-spacing:-.025em}
+#ineCameraPanel .ine-scan-close{flex:none;width:44px;height:44px;border:1px solid #ffffff40;border-radius:50%;background:#ffffff12;color:#fff;display:grid;place-items:center;font-size:20px;line-height:1;padding:0}
+#ineCameraPanel .ine-camera{position:relative;display:grid;place-items:center;width:100%;height:100%;min-height:0;aspect-ratio:auto;margin:0;border-radius:0;overflow:hidden;background:#171f2d;container-type:size}
+#ineCameraPanel .ine-camera video{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;object-position:50% 50%;display:block}
+#ineCameraPanel .ine-guide{position:relative;inset:auto;box-sizing:content-box;width:min(calc(100vw - 34px),max(84px,calc((100vh - 220px)*1.586)),1200px);aspect-ratio:1.586;border:0;border-radius:13px;box-shadow:0 0 0 9999px #0009,0 0 0 2px #ffffffd9;pointer-events:none}
+@supports(width:1cqh){#ineCameraPanel .ine-guide{width:min(92cqw,calc(88cqh * 1.586),1200px)}}
+#ineCameraPanel .ine-guide:before,#ineCameraPanel .ine-guide:after{content:"";position:absolute;inset:-3px;pointer-events:none;border-radius:14px;background:linear-gradient(#fff,#fff) left top/34px 4px no-repeat,linear-gradient(#fff,#fff) left top/4px 34px no-repeat,linear-gradient(#fff,#fff) right bottom/34px 4px no-repeat,linear-gradient(#fff,#fff) right bottom/4px 34px no-repeat}
+#ineCameraPanel .ine-guide:after{transform:scaleX(-1)}
+.ine-scan-footer{padding:12px calc(18px + env(safe-area-inset-right,0px)) calc(14px + env(safe-area-inset-bottom,0px)) calc(18px + env(safe-area-inset-left,0px));background:#111825;display:flex;align-items:center;flex-direction:column;gap:12px;text-align:center}
+.ine-capture-status{font-size:13px;color:#e4e7ed;max-width:460px;line-height:1.4}
+#ineCameraPanel .ine-scan-shutter{display:flex;align-items:center;justify-content:center;gap:12px;border:0;border-radius:100px;background:#fff;color:#151b27;width:min(100%,340px);min-height:58px;padding:9px 25px;font-size:15px;font-weight:750}
+#ineCameraPanel .ine-scan-shutter span{width:34px;height:34px;border-radius:50%;border:2px solid #151b27;box-shadow:inset 0 0 0 3px #fff;background:#151b27}
+#ineCameraPanel .ine-scan-shutter:disabled{opacity:.45;cursor:wait}
+#ineCameraPanel button:focus-visible{outline:3px solid #ef97c4;outline-offset:3px}
+@media(orientation:landscape) and (max-height:520px){.ine-scan-header{padding-top:calc(5px + env(safe-area-inset-top,0px));padding-bottom:5px}.ine-scan-header h2{font-size:18px}.ine-scan-footer{flex-direction:row;justify-content:center;padding-top:6px;padding-bottom:calc(6px + env(safe-area-inset-bottom,0px));gap:14px}.ine-capture-status{font-size:12px;text-align:left;max-width:355px}.ine-scan-footer .ine-scan-shutter{max-width:220px;min-height:44px!important}.ine-scan-shutter span{width:28px!important;height:28px!important}}
