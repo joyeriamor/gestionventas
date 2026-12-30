@@ -26,7 +26,15 @@ const username=(x:unknown)=>String(x??"").trim().toLowerCase();
 const str=(x:unknown,max=250)=>String(x??"").trim().slice(0,max);
 const kind=(x:unknown)=>{need(x==="seller"||x==="promoter","Selecciona Vendedora o Promotora.");return String(x)};
 // Decode and check JPEG structure before sending bytes to the database.
-function jpegValid(value:string){try{const j=atob(value),n=j.length;if(n<128||n>262144||j.charCodeAt(0)!==255||j.charCodeAt(1)!==216||j.charCodeAt(n-2)!==255||j.charCodeAt(n-1)!==217)return false;let i=2,frame=false;while(i<n-2){if(j.charCodeAt(i++)!==255)return false;while(i<n&&j.charCodeAt(i)===255)i++;if(i>=n-2)return false;const m=j.charCodeAt(i++);if(m===218)return frame;if(m===217||m===0||m===216)return false;if(m===1||(m>=208&&m<=215))continue;if(i+2>n)return false;const len=j.charCodeAt(i)*256+j.charCodeAt(i+1);if(len<2||i+len>n-2)return false;if([192,193,194].includes(m)){if(len<8)return false;const h=j.charCodeAt(i+3)*256+j.charCodeAt(i+4),w=j.charCodeAt(i+5)*256+j.charCodeAt(i+6);if(!w||!h||w>720||h>720)return false;frame=true}i+=len}return false}catch{return false}}
+function jpegValid(value:string,maxBytes=262144,maxEdge=720,landscape=false){try{const j=atob(value),n=j.length;if(n<128||n>maxBytes||j.charCodeAt(0)!==255||j.charCodeAt(1)!==216||j.charCodeAt(n-2)!==255||j.charCodeAt(n-1)!==217)return false;let i=2,frame=false;while(i<n-2){if(j.charCodeAt(i++)!==255)return false;while(i<n&&j.charCodeAt(i)===255)i++;if(i>=n-2)return false;const m=j.charCodeAt(i++);if(m===218)return frame;if(m===217||m===0||m===216)return false;if(m===1||(m>=208&&m<=215))continue;if(i+2>n)return false;const len=j.charCodeAt(i)*256+j.charCodeAt(i+1);if(len<2||i+len>n-2)return false;if([192,193,194].includes(m)){if(len<8)return false;const h=j.charCodeAt(i+3)*256+j.charCodeAt(i+4),w=j.charCodeAt(i+5)*256+j.charCodeAt(i+6);if(!w||!h||w>maxEdge||h>maxEdge||landscape&&(w/h<1.35||w/h>1.9))return false;frame=true}i+=len}return false}catch{return false}}
+const INE_BUCKET="gestionventas-ine",INE_LIMIT=225280;
+const storageHeaders={apikey:KEY,Authorization:"Bearer "+KEY};
+const binary=(value:string)=>Uint8Array.from(atob(value),c=>c.charCodeAt(0));
+const b64=(bytes:Uint8Array)=>{let result="";for(let i=0;i<bytes.length;i+=8192)result+=String.fromCharCode(...bytes.subarray(i,i+8192));return btoa(result)};
+async function storeINE(path:string,image:string){const r=await fetch(URL+"/storage/v1/object/"+INE_BUCKET+"/"+path,{method:"POST",headers:{...storageHeaders,"Content-Type":"image/jpeg","x-upsert":"false","Cache-Control":"no-store"},body:binary(image)});if(!r.ok)throw new Failure("No se pudo guardar la fotografía de la INE. Intenta nuevamente.",500)}
+async function removeINE(folder:string){try{const r=await fetch(URL+"/storage/v1/object/"+INE_BUCKET,{method:"DELETE",headers:{...storageHeaders,"Content-Type":"application/json"},body:JSON.stringify({prefixes:[folder+"/front.jpg",folder+"/back.jpg"]})});if(!r.ok)console.error("INE cleanup",r.status)}catch{console.error("INE cleanup failed")}}
+async function loadINE(path:string){const r=await fetch(URL+"/storage/v1/object/authenticated/"+INE_BUCKET+"/"+path,{headers:storageHeaders});if(!r.ok)throw new Failure("No se pudo recuperar la fotografía privada.",500);const bytes=new Uint8Array(await r.arrayBuffer());need(bytes.length<=INE_LIMIT,"Fotografía no disponible.",500);return b64(bytes)}
+async function identityFor(id:string){const doc=(await db("promo_identity_documents?select=folder_id,address,birth_date,expiry_year,curp,consent_at&person_id=eq."+eq(id)))[0];if(!doc)return {document:null};const [front,back]=await Promise.all([loadINE(doc.folder_id+"/front.jpg"),loadINE(doc.folder_id+"/back.jpg")]);return {document:{address:doc.address,birth_date:doc.birth_date,expiry_year:doc.expiry_year,curp:doc.curp,consent_at:doc.consent_at,front,back}}}
 const uuid=(x:unknown)=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
 const roleName=(x:string)=>x==="seller"?"Vendedora":"Promotora";
 const ruleId=(k:string)=>k==="seller"?2:1;
@@ -37,7 +45,7 @@ Deno.serve(async req=>{
  if(req.method==="OPTIONS")return new Response(null,{headers:cors});
  if(req.method!=="POST")return json({error:"Método no permitido."},405);
  try{
- need(Number(req.headers.get("content-length")||0)<=400000,"Solicitud demasiado grande.",413);
+ need(Number(req.headers.get("content-length")||0)<=1100000,"Solicitud demasiado grande.",413);
  const d=await req.json(), action=String(d.action??""), token=String(d.token??"");
  const ip=await hash(req.headers.get("cf-connecting-ip")||req.headers.get("x-real-ip")||"unknown");
  if(action==="health")return json({ok:true});
@@ -54,8 +62,29 @@ Deno.serve(async req=>{
   const k=kind(d.kind);
   need(uuid(d.advisor_id)&&uuid(d.group_id),"Selecciona un asesor y un grupo.");
   const photo=String(d.selfie??"");need(photo.length>=172&&photo.length<=349528&&/^[A-Za-z0-9+/]+={0,2}$/.test(photo)&&jpegValid(photo),"Captura una selfie válida con la cámara frontal.");
-  await rpc("promo_register_enrolled",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password,p_kind:k,p_advisor:d.advisor_id,p_group:d.group_id,p_selfie_base64:photo});
-  await audit("Registro público","Alta pendiente",u+" · "+roleName(k));return json({ok:true});
+  const front=String(d.ine_front??""),back=String(d.ine_back??"");
+  const validDocument=(x:string)=>x.length>=172&&x.length<=300376&&/^[A-Za-z0-9+/]+={0,2}$/.test(x)&&jpegValid(x,INE_LIMIT,1400,true);
+  need(validDocument(front)&&validDocument(back)&&front!==back,"Captura el frente y reverso de tu INE por separado.");
+  const address=str(d.address,400),locality=str(d.locality),birth=str(d.birth_date,10),year=Number(d.expiry_year),curp=str(d.curp,18).toUpperCase();
+  need(address.length>=4&&locality.length>=2,"Completa tu domicilio y localidad.");
+  need(/^\d{4}-\d{2}-\d{2}$/.test(birth)&&birth>="1900-01-01"&&birth<=new Date().toISOString().slice(0,10),"Revisa tu fecha de nacimiento.");
+  need(Number.isInteger(year)&&year>=1900&&year<=2200,"Revisa el año final de vigencia.");
+  need(/^[A-Z]{4}[0-9]{6}[A-Z]{6}[A-Z0-9][0-9]$/.test(curp),"Revisa el formato de tu CURP.");
+  need(d.ine_consent===true,"Confirma los datos y la autorización de conservar las fotos de tu INE.");
+  // Verify availability before accepting document bytes.
+  const [validA,validG,existing]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(d.advisor_id)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(d.advisor_id)+"&id=eq."+eq(d.group_id)),db("promo_people?select=id&username=eq."+eq(u))]);
+  need(validA.length&&validG.length,"Selecciona un asesor y grupo activos.");need(!existing.length,"El usuario ya existe.");
+  const folder=crypto.randomUUID();let committed=false;
+  try{
+   await storeINE(folder+"/front.jpg",front);await storeINE(folder+"/back.jpg",back);
+   await rpc("promo_register_identity",{p_username:u,p_name:name,p_phone:phone,p_locality:locality,p_email:str(d.email),p_password:password,p_kind:k,p_advisor:d.advisor_id,p_group:d.group_id,p_selfie_base64:photo,p_address:address,p_birth_date:birth,p_expiry_year:year,p_curp:curp,p_folder:folder,p_consent:true});committed=true;
+  }catch(err){
+   // If the database response was interrupted, never delete documents of an already committed registration.
+   try{committed=(await db("promo_identity_documents?select=person_id&folder_id=eq."+eq(folder))).length>0;if(!committed)await removeINE(folder)}catch{console.error("INE registration reconciliation pending")}
+   if(!committed)throw err;
+  }
+  try{await audit("Registro público","Alta pendiente",u+" · "+roleName(k))}catch{console.error("Registration audit unavailable")}
+  return json({ok:true});
  }
  if(action==="admin_login"){
   await throttle("admin-login:"+ip,30);const u=username(d.username);need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario o contraseña incorrectos.",401);
@@ -69,9 +98,10 @@ Deno.serve(async req=>{
   const p=await person(token);
   if(action==="logout"){await db("promo_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
   if(action==="photo"){const photo=await rpc("promo_selfie_for",{p_id:p.id});return json({photo:photo||null})}
+  if(action==="identity")return json(await identityFor(p.id));
   if(action==="data"){
-   const [a,g,photos]=await Promise.all([p.advisor_id?db("promo_advisors?select=name&id=eq."+eq(p.advisor_id)):[],p.group_id?db("promo_groups?select=name&id=eq."+eq(p.group_id)):[],db("promo_selfies?select=person_id&person_id=eq."+eq(p.id))]);
-   const profile={...p,advisor_name:a[0]?.name||"",group_name:g[0]?.name||"",has_photo:photos.length>0};
+   const [a,g,photos,documents]=await Promise.all([p.advisor_id?db("promo_advisors?select=name&id=eq."+eq(p.advisor_id)):[],p.group_id?db("promo_groups?select=name&id=eq."+eq(p.group_id)):[],db("promo_selfies?select=person_id&person_id=eq."+eq(p.id)),db("promo_identity_documents?select=person_id&person_id=eq."+eq(p.id))]);
+   const profile={...p,advisor_name:a[0]?.name||"",group_name:g[0]?.name||"",has_photo:photos.length>0,has_ine:documents.length>0};
    if(p.status!=="active")return json({profile,rules:null,sales:[],gifts:[],rewards:[],total:0});
    const [rules,sales,gifts,rewards,total]=await Promise.all([rule(p.kind),all("promo_sales?select=folio,sale_date,gross,net,cancelled&person_id=eq."+eq(p.id)+"&order=sale_date.desc,folio"),all("promo_gifts?active=eq.true&kind=eq."+eq(p.kind)+"&order=level,title"),all("promo_rewards?person_id=eq."+eq(p.id)+"&select=*,promo_gifts(title)&order=created_at.desc"),rpc("promo_total",{p_id:p.id})]);
    return json({profile,rules,sales,gifts,rewards,total});
@@ -83,10 +113,11 @@ Deno.serve(async req=>{
  const a=await admin(token), actor=a.display_name;
  if(action==="logout"){await db("promo_admin_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
  if(action==="data"){
-  const [rules,people,sales,gifts,rewards,logs,advisors,groups,photos]=await Promise.all([db("promo_rules?order=id"),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200"),all("promo_advisors?order=name,id"),all("promo_groups?order=name,id"),all("promo_selfies?select=person_id&order=person_id")]);
-  const photoIds=new Set(photos.map(x=>x.person_id));
-  return json({profile:a,rules,people:people.map(p=>({...p,has_photo:photoIds.has(p.id)})),sales,gifts,rewards,logs,advisors,groups});
+  const [rules,people,sales,gifts,rewards,logs,advisors,groups,photos,documents]=await Promise.all([db("promo_rules?order=id"),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200"),all("promo_advisors?order=name,id"),all("promo_groups?order=name,id"),all("promo_selfies?select=person_id&order=person_id"),all("promo_identity_documents?select=person_id&order=person_id")]);
+  const photoIds=new Set(photos.map(x=>x.person_id)),docIds=new Set(documents.map(x=>x.person_id));
+  return json({profile:a,rules,people:people.map(p=>({...p,has_photo:photoIds.has(p.id),has_ine:docIds.has(p.id)})),sales,gifts,rewards,logs,advisors,groups});
  }
+ if(action==="identity"){need(uuid(d.id),"Cuenta inválida.");const result=await identityFor(d.id);if(result.document)await audit(actor,"Consulta de expediente INE",d.id);return json(result)}
  if(action==="photo"){
   need(uuid(d.id),"Cuenta inválida.");const photo=await rpc("promo_selfie_for",{p_id:d.id});return json({photo:photo||null});
  }

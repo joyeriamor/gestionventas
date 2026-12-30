@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="es"><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob: https://cdnjs.cloudflare.com https://cdn.jsdelivr.net; worker-src blob: https://cdn.jsdelivr.net; child-src blob:; connect-src https://cdn.jsdelivr.net https://cdnjs.cloudflare.com; img-src data: blob:; base-uri 'none'; form-action 'none'"><title>Lector local de texto</title></head><body>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/tesseract.js/6.0.1/tesseract.min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
+<script>
+"use strict";
+const origin="https://joyeriamor.github.io";
+let busy=false;
+const send=(data)=>parent.postMessage(data,origin);
+window.addEventListener("message",async event=>{
+ if(event.source!==parent||event.origin!==origin||event.data?.type!=="ine-read"||busy)return;
+ const {id,image,back}=event.data;if(typeof image!=="string"||!image.startsWith("data:image/jpeg;base64,")||image.length>300399)return;
+ busy=true;let worker;
+ try {
+  if(!window.Tesseract)throw Error("No está disponible el motor OCR");
+  worker=await Tesseract.createWorker("spa",1,{
+   workerPath:"https://cdn.jsdelivr.net/npm/tesseract.js@6.0.1/dist/worker.min.js",
+   corePath:"https://cdn.jsdelivr.net/npm/tesseract.js-core@6.0.0",
+   langPath:"https://cdn.jsdelivr.net/npm/@tesseract.js-data/spa@1.0.0/4.0.0_best_int",
+   cacheMethod:"none",workerBlobURL:true,
+   logger:m=>{if(m.status==="recognizing text")send({type:"ine-progress",id,progress:Math.round(m.progress*100)})}
+  });
+  await worker.setParameters({tessedit_pageseg_mode:"11",preserve_interword_spaces:"1"});
+  const result=await worker.recognize(image);
+  let secondary="";if(typeof back==="string"&&back.startsWith("data:image/jpeg;base64,")&&back.length<=300399){try{secondary=String((await worker.recognize(back)).data.text||"").slice(0,20000)}catch{}}
+  send({type:"ine-result",id,text:String(result.data.text||"").slice(0,20000),back:secondary});
+ }catch{send({type:"ine-error",id})}
+ finally{if(worker)await worker.terminate().catch(()=>{});busy=false}
+});
+send({type:"ine-ready"});
+</script></body></html>
