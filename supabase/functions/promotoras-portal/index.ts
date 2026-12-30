@@ -13,7 +13,7 @@ async function get(base:string,key:string,token:string,path:string,method="GET",
 const db=(path:string,method="GET",body?:unknown,prefer?:string)=>get(URL,KEY,KEY,"/rest/v1/"+path,method,body,prefer);
 const rpc=(name:string,body:unknown)=>db("rpc/"+name,"POST",body);
 const eq=(x:unknown)=>encodeURIComponent(String(x));
-const profileFields="id,username,full_name,phone,locality,email,status,created_at";
+const profileFields="id,username,full_name,phone,locality,email,status,kind,created_at";
 async function hash(s:string){return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))),x=>x.toString(16).padStart(2,"0")).join("")}
 async function throttle(key:string,limit:number){if(!await rpc("promo_throttle",{p_key:key,p_limit:limit}))throw new Failure("Demasiados intentos. Espera 15 minutos.",429)}
 async function all(path:string,base=URL,key=KEY,token=KEY){
@@ -24,7 +24,10 @@ async function admin(token:string){need(/^[a-f0-9]{64}$/.test(token),"Inicia ses
 async function person(token:string){need(/^[a-f0-9]{64}$/.test(token),"Inicia sesión.",401);const digest=await hash(token);const s=(await db("promo_sessions?select=person_id&token_hash=eq."+digest+"&expires_at=gt."+eq(new Date().toISOString())))[0];need(s,"La sesión ha vencido.",401);const p=(await db("promo_people?select="+profileFields+"&id=eq."+eq(s.person_id)))[0];need(p&&p.status!=="disabled","Cuenta deshabilitada.",403);return p}
 const username=(x:unknown)=>String(x??"").trim().toLowerCase();
 const str=(x:unknown,max=250)=>String(x??"").trim().slice(0,max);
-const rule=async()=> (await db("promo_rules?id=eq.1"))[0];
+const kind=(x:unknown)=>{need(x==="seller"||x==="promoter","Selecciona Vendedora o Promotora.");return String(x)};
+const roleName=(x:string)=>x==="seller"?"Vendedora":"Promotora";
+const ruleId=(k:string)=>k==="seller"?2:1;
+const rule=async(k:string)=> (await db("promo_rules?id=eq."+ruleId(k)))[0];
 const audit=(a:string,action:string,detail:string)=>db("promo_audit","POST",{actor:a,action,detail});
 const number=(x:unknown)=>{need(x!==""&&x!==null&&x!==undefined&&Number.isFinite(Number(x))&&Number(x)>=0,"Introduce una cantidad válida.");return Number(x)};
 Deno.serve(async req=>{
@@ -39,8 +42,9 @@ Deno.serve(async req=>{
   need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario: 3 a 32 caracteres, sin espacios.");
   need(new TextEncoder().encode(password).length>=8&&new TextEncoder().encode(password).length<=72,"Contraseña de 8 a 72 bytes.");
   const name=str(d.full_name,150), phone=str(d.phone,30);need(name.length>=3&&phone.length>=7,"Ingresa tu nombre y teléfono.");
-  await rpc("promo_register",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password});
-  await audit("Registro público","Alta pendiente",u);return json({ok:true});
+  const k=kind(d.kind);
+  await rpc("promo_register_kind",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password,p_kind:k});
+  await audit("Registro público","Alta pendiente",u+" · "+roleName(k));return json({ok:true});
  }
  if(action==="admin_login"){
   await throttle("admin-login:"+ip,30);const u=username(d.username);need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario o contraseña incorrectos.",401);
@@ -55,7 +59,7 @@ Deno.serve(async req=>{
   if(action==="logout"){await db("promo_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
   if(action==="data"){
    if(p.status!=="active")return json({profile:p,rules:null,sales:[],gifts:[],rewards:[],total:0});
-   const [rules,sales,gifts,rewards,total]=await Promise.all([rule(),all("promo_sales?select=folio,sale_date,gross,net,cancelled&person_id=eq."+eq(p.id)+"&order=sale_date.desc,folio"),all("promo_gifts?active=eq.true&order=level,title"),all("promo_rewards?person_id=eq."+eq(p.id)+"&select=*,promo_gifts(title)&order=created_at.desc"),rpc("promo_total",{p_id:p.id})]);
+   const [rules,sales,gifts,rewards,total]=await Promise.all([rule(p.kind),all("promo_sales?select=folio,sale_date,gross,net,cancelled&person_id=eq."+eq(p.id)+"&order=sale_date.desc,folio"),all("promo_gifts?active=eq.true&kind=eq."+eq(p.kind)+"&order=level,title"),all("promo_rewards?person_id=eq."+eq(p.id)+"&select=*,promo_gifts(title)&order=created_at.desc"),rpc("promo_total",{p_id:p.id})]);
    return json({profile:p,rules,sales,gifts,rewards,total});
   }
   if(action==="claim"){await rpc("promo_claim",{p_id:p.id,p_gift:d.id});await audit(p.username,"Solicitud de regalo",String(d.id));return json({ok:true})}
@@ -65,30 +69,30 @@ Deno.serve(async req=>{
  const a=await admin(token), actor=a.display_name;
  if(action==="logout"){await db("promo_admin_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
  if(action==="data"){
-  const [rules,people,sales,gifts,rewards,logs]=await Promise.all([rule(),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200")]);
+  const [rules,people,sales,gifts,rewards,logs]=await Promise.all([db("promo_rules?order=id"),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200")]);
   return json({profile:a,rules,people,sales,gifts,rewards,logs});
  }
  if(action==="person_status"){
   need(["active","disabled","pending"].includes(d.status),"Estado inválido.");
-  await db("promo_people?id=eq."+eq(d.id),"PATCH",{status:d.status});if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de promotora",String(d.id)+" → "+d.status);return json({ok:true})
+  await db("promo_people?id=eq."+eq(d.id),"PATCH",{status:d.status});if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);return json({ok:true})
  }
  if(action==="rules"){
-  const bronze=number(d.bronze),silver=number(d.silver),gold=number(d.gold);need(bronze<silver&&silver<gold,"Las metas deben aumentar: Bronce, Plata y Oro.");
+  const k=kind(d.kind),bronze=number(d.bronze),silver=number(d.silver),gold=number(d.gold);need(bronze<silver&&silver<gold,"Las metas deben aumentar: Bronce, Plata y Oro.");
   need(["gross","net"].includes(d.metric),"Métrica inválida.");const start=d.period_start||null,end=d.period_end||null;need(!start||!end||start<=end,"Fechas inválidas.");
-  await db("promo_rules?id=eq.1","PATCH",{bronze,silver,gold,metric:d.metric,period_start:start,period_end:end,notes:str(d.notes,2000)});await audit(actor,"Reglas actualizadas","Metas: "+bronze+" / "+silver+" / "+gold);return json({ok:true})
+  await db("promo_rules?id=eq."+ruleId(k),"PATCH",{bronze,silver,gold,metric:d.metric,period_start:start,period_end:end,notes:str(d.notes,2000)});await audit(actor,"Reglas actualizadas",roleName(k)+" · Metas: "+bronze+" / "+silver+" / "+gold);return json({ok:true})
  }
  if(action==="gift"){
   const title=str(d.title,150),description=str(d.description,1500),image_url=str(d.image_url,1000),level=number(d.level),stock=number(d.stock);
   need(title&&[1,2,3].includes(level)&&Number.isInteger(stock),"Revisa los datos del regalo.");
   need(!image_url||/^https:\/\/[^ ]+$/i.test(image_url),"Usa una dirección HTTPS de imagen.");
   const item={title,description,image_url,level,stock,active:d.active===true};
-  if(d.id)await db("promo_gifts?id=eq."+eq(d.id),"PATCH",item);else await db("promo_gifts","POST",item);
+  if(d.id)await db("promo_gifts?id=eq."+eq(d.id),"PATCH",item);else await db("promo_gifts","POST",{...item,kind:kind(d.kind)});
   await audit(actor,"Regalo actualizado",title);return json({ok:true})
  }
  if(action==="reward_status"){await rpc("promo_reward_status",{p_reward:d.id,p_status:d.status});await audit(actor,"Entrega de recompensa",String(d.id)+" → "+d.status);return json({ok:true})}
  if(action==="link"){
   const keys=Array.isArray(d.keys)?d.keys:[];need(keys.length>0&&keys.length<=200,"Selecciona de 1 a 200 ventas.");
-  if(d.person_id){const p=(await db("promo_people?select=id,status&id=eq."+eq(d.person_id)))[0];need(p?.status==="active","Selecciona una promotora activa.")}
+  if(d.person_id){const p=(await db("promo_people?select=id,status&id=eq."+eq(d.person_id)))[0];need(p?.status==="active","Selecciona una vendedora o promotora activa.")}
   for(const k of keys)await db("promo_sales?source_key=eq."+eq(k),"PATCH",{person_id:d.person_id||null});
   await audit(actor,"Vinculación de ventas",keys.length+" folios → "+(d.person_id||"sin asignar"));return json({ok:true})
  }
