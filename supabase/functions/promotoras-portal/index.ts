@@ -13,7 +13,7 @@ async function get(base:string,key:string,token:string,path:string,method="GET",
 const db=(path:string,method="GET",body?:unknown,prefer?:string)=>get(URL,KEY,KEY,"/rest/v1/"+path,method,body,prefer);
 const rpc=(name:string,body:unknown)=>db("rpc/"+name,"POST",body);
 const eq=(x:unknown)=>encodeURIComponent(String(x));
-const profileFields="id,username,full_name,phone,locality,email,status,kind,created_at";
+const profileFields="id,username,full_name,phone,locality,email,status,kind,advisor_id,group_id,created_at";
 async function hash(s:string){return Array.from(new Uint8Array(await crypto.subtle.digest("SHA-256",new TextEncoder().encode(s))),x=>x.toString(16).padStart(2,"0")).join("")}
 async function throttle(key:string,limit:number){if(!await rpc("promo_throttle",{p_key:key,p_limit:limit}))throw new Failure("Demasiados intentos. Espera 15 minutos.",429)}
 async function all(path:string,base=URL,key=KEY,token=KEY){
@@ -25,6 +25,9 @@ async function person(token:string){need(/^[a-f0-9]{64}$/.test(token),"Inicia se
 const username=(x:unknown)=>String(x??"").trim().toLowerCase();
 const str=(x:unknown,max=250)=>String(x??"").trim().slice(0,max);
 const kind=(x:unknown)=>{need(x==="seller"||x==="promoter","Selecciona Vendedora o Promotora.");return String(x)};
+// Decode and check JPEG structure before sending bytes to the database.
+function jpegValid(value:string){try{const j=atob(value),n=j.length;if(n<128||n>262144||j.charCodeAt(0)!==255||j.charCodeAt(1)!==216||j.charCodeAt(n-2)!==255||j.charCodeAt(n-1)!==217)return false;let i=2,frame=false;while(i<n-2){if(j.charCodeAt(i++)!==255)return false;while(i<n&&j.charCodeAt(i)===255)i++;if(i>=n-2)return false;const m=j.charCodeAt(i++);if(m===218)return frame;if(m===217||m===0||m===216)return false;if(m===1||(m>=208&&m<=215))continue;if(i+2>n)return false;const len=j.charCodeAt(i)*256+j.charCodeAt(i+1);if(len<2||i+len>n-2)return false;if([192,193,194].includes(m)){if(len<8)return false;const h=j.charCodeAt(i+3)*256+j.charCodeAt(i+4),w=j.charCodeAt(i+5)*256+j.charCodeAt(i+6);if(!w||!h||w>720||h>720)return false;frame=true}i+=len}return false}catch{return false}}
+const uuid=(x:unknown)=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
 const roleName=(x:string)=>x==="seller"?"Vendedora":"Promotora";
 const ruleId=(k:string)=>k==="seller"?2:1;
 const rule=async(k:string)=> (await db("promo_rules?id=eq."+ruleId(k)))[0];
@@ -34,16 +37,24 @@ Deno.serve(async req=>{
  if(req.method==="OPTIONS")return new Response(null,{headers:cors});
  if(req.method!=="POST")return json({error:"Método no permitido."},405);
  try{
+ need(Number(req.headers.get("content-length")||0)<=400000,"Solicitud demasiado grande.",413);
  const d=await req.json(), action=String(d.action??""), token=String(d.token??"");
  const ip=await hash(req.headers.get("cf-connecting-ip")||req.headers.get("x-real-ip")||"unknown");
  if(action==="health")return json({ok:true});
+ if(action==="catalog"){
+  await throttle("catalog:"+ip,180);
+  const [advisors,groups]=await Promise.all([all("promo_advisors?select=id,name&active=eq.true&order=name,id"),all("promo_groups?select=id,name,advisor_id&active=eq.true&order=name,id")]);
+  const ids=new Set(advisors.map(x=>x.id));return json({advisors,groups:groups.filter(x=>ids.has(x.advisor_id))});
+ }
  if(action==="register"){
   await throttle("register:"+ip,12); const u=username(d.username),password=String(d.password??"");
   need(/^[a-z0-9][a-z0-9._-]{2,31}$/.test(u),"Usuario: 3 a 32 caracteres, sin espacios.");
   need(new TextEncoder().encode(password).length>=8&&new TextEncoder().encode(password).length<=72,"Contraseña de 8 a 72 bytes.");
   const name=str(d.full_name,150), phone=str(d.phone,30);need(name.length>=3&&phone.length>=7,"Ingresa tu nombre y teléfono.");
   const k=kind(d.kind);
-  await rpc("promo_register_kind",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password,p_kind:k});
+  need(uuid(d.advisor_id)&&uuid(d.group_id),"Selecciona un asesor y un grupo.");
+  const photo=String(d.selfie??"");need(photo.length>=172&&photo.length<=349528&&/^[A-Za-z0-9+/]+={0,2}$/.test(photo)&&jpegValid(photo),"Captura una selfie válida con la cámara frontal.");
+  await rpc("promo_register_enrolled",{p_username:u,p_name:name,p_phone:phone,p_locality:str(d.locality),p_email:str(d.email),p_password:password,p_kind:k,p_advisor:d.advisor_id,p_group:d.group_id,p_selfie_base64:photo});
   await audit("Registro público","Alta pendiente",u+" · "+roleName(k));return json({ok:true});
  }
  if(action==="admin_login"){
@@ -57,10 +68,13 @@ Deno.serve(async req=>{
  if(d.mode==="promo"){
   const p=await person(token);
   if(action==="logout"){await db("promo_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
+  if(action==="photo"){const photo=await rpc("promo_selfie_for",{p_id:p.id});return json({photo:photo||null})}
   if(action==="data"){
-   if(p.status!=="active")return json({profile:p,rules:null,sales:[],gifts:[],rewards:[],total:0});
+   const [a,g,photos]=await Promise.all([p.advisor_id?db("promo_advisors?select=name&id=eq."+eq(p.advisor_id)):[],p.group_id?db("promo_groups?select=name&id=eq."+eq(p.group_id)):[],db("promo_selfies?select=person_id&person_id=eq."+eq(p.id))]);
+   const profile={...p,advisor_name:a[0]?.name||"",group_name:g[0]?.name||"",has_photo:photos.length>0};
+   if(p.status!=="active")return json({profile,rules:null,sales:[],gifts:[],rewards:[],total:0});
    const [rules,sales,gifts,rewards,total]=await Promise.all([rule(p.kind),all("promo_sales?select=folio,sale_date,gross,net,cancelled&person_id=eq."+eq(p.id)+"&order=sale_date.desc,folio"),all("promo_gifts?active=eq.true&kind=eq."+eq(p.kind)+"&order=level,title"),all("promo_rewards?person_id=eq."+eq(p.id)+"&select=*,promo_gifts(title)&order=created_at.desc"),rpc("promo_total",{p_id:p.id})]);
-   return json({profile:p,rules,sales,gifts,rewards,total});
+   return json({profile,rules,sales,gifts,rewards,total});
   }
   if(action==="claim"){await rpc("promo_claim",{p_id:p.id,p_gift:d.id});await audit(p.username,"Solicitud de regalo",String(d.id));return json({ok:true})}
   throw new Failure("Acción no autorizada.",403)
@@ -69,12 +83,38 @@ Deno.serve(async req=>{
  const a=await admin(token), actor=a.display_name;
  if(action==="logout"){await db("promo_admin_sessions?token_hash=eq."+await hash(token),"DELETE");return json({ok:true})}
  if(action==="data"){
-  const [rules,people,sales,gifts,rewards,logs]=await Promise.all([db("promo_rules?order=id"),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200")]);
-  return json({profile:a,rules,people,sales,gifts,rewards,logs});
+  const [rules,people,sales,gifts,rewards,logs,advisors,groups,photos]=await Promise.all([db("promo_rules?order=id"),all("promo_people?select="+profileFields+"&order=created_at.desc,id"),all("promo_sales?order=sale_date.desc,source_key"),all("promo_gifts?order=level,title"),all("promo_rewards?select=*,promo_gifts(title)&order=created_at.desc,id"),db("promo_audit?order=created_at.desc&limit=200"),all("promo_advisors?order=name,id"),all("promo_groups?order=name,id"),all("promo_selfies?select=person_id&order=person_id")]);
+  const photoIds=new Set(photos.map(x=>x.person_id));
+  return json({profile:a,rules,people:people.map(p=>({...p,has_photo:photoIds.has(p.id)})),sales,gifts,rewards,logs,advisors,groups});
+ }
+ if(action==="photo"){
+  need(uuid(d.id),"Cuenta inválida.");const photo=await rpc("promo_selfie_for",{p_id:d.id});return json({photo:photo||null});
+ }
+ if(action==="advisor"){
+  const name=str(d.name,100);need(name.length>=2&&typeof d.active==="boolean","Ingresa el nombre del asesor y su estado.");
+  if(d.id){need(uuid(d.id),"Asesor inválido.");need((await db("promo_advisors?id=eq."+eq(d.id),"PATCH",{name,active:d.active})).length,"No se encontró el asesor.");}
+  else await db("promo_advisors","POST",{name,active:d.active});
+  await audit(actor,"Asesor actualizado",name);return json({ok:true});
+ }
+ if(action==="group"){
+  const name=str(d.name,100);need(name.length>=1&&typeof d.active==="boolean","Ingresa el nombre del grupo y su estado.");
+  if(d.id){need(uuid(d.id),"Grupo inválido.");need((await db("promo_groups?id=eq."+eq(d.id),"PATCH",{name,active:d.active})).length,"No se encontró el grupo.");}
+  else {need(uuid(d.advisor_id),"Selecciona el asesor.");const a=(await db("promo_advisors?select=id,active&id=eq."+eq(d.advisor_id)))[0];need(a?.active,"Selecciona un asesor activo.");await db("promo_groups","POST",{name,advisor_id:d.advisor_id,active:d.active});}
+  await audit(actor,"Grupo actualizado",name);return json({ok:true});
  }
  if(action==="person_status"){
   need(["active","disabled","pending"].includes(d.status),"Estado inválido.");
-  await db("promo_people?id=eq."+eq(d.id),"PATCH",{status:d.status});if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);return json({ok:true})
+  need(uuid(d.id),"Cuenta inválida.");const p=(await db("promo_people?select=id,advisor_id,group_id&id=eq."+eq(d.id)))[0];need(p,"No se encontró la cuenta.");
+  const assignment:Record<string,unknown>={status:d.status};
+  if(d.advisor_id!==undefined||d.group_id!==undefined){
+   need(uuid(d.advisor_id)&&uuid(d.group_id),"Selecciona un asesor y grupo.");
+   if(p.advisor_id!==d.advisor_id||p.group_id!==d.group_id){
+    const [a,g]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(d.advisor_id)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(d.advisor_id)+"&id=eq."+eq(d.group_id))]);
+    need(a.length&&g.length,"Selecciona un asesor y grupo activos que correspondan.");assignment.advisor_id=d.advisor_id;assignment.group_id=d.group_id;
+    await audit(actor,"Asignación de equipo",String(d.id)+" → "+d.advisor_id+" / "+d.group_id);
+   }
+  }
+  await db("promo_people?id=eq."+eq(d.id),"PATCH",assignment);if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);return json({ok:true})
  }
  if(action==="rules"){
   const k=kind(d.kind),bronze=number(d.bronze),silver=number(d.silver),gold=number(d.gold);need(bronze<silver&&silver<gold,"Las metas deben aumentar: Bronce, Plata y Oro.");
