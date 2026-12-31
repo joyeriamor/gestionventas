@@ -37,6 +37,12 @@ async function loadINE(path:string){const r=await fetch(URL+"/storage/v1/object/
 async function identityFor(id:string){const doc=(await db("promo_identity_documents?select=folder_id,address,birth_date,expiry_year,curp,consent_at&person_id=eq."+eq(id)))[0];if(!doc)return {document:null};const [front,back]=await Promise.all([loadINE(doc.folder_id+"/front.jpg"),loadINE(doc.folder_id+"/back.jpg")]);return {document:{address:doc.address,birth_date:doc.birth_date,expiry_year:doc.expiry_year,curp:doc.curp,consent_at:doc.consent_at,front,back}}}
 const uuid=(x:unknown)=>typeof x==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(x);
 const roleName=(x:string)=>x==="seller"?"Vendedora":"Promotora";
+const matchName=(x:unknown)=>String(x??"").trim().replace(/\s+/g," ").toUpperCase().replace(/[ÁÉÍÓÚÜ]/g,c=>("AEIOUU"["ÁÉÍÓÚÜ".indexOf(c)]||c));
+async function autoLink(actor:string,keys:string[]|null=null,recheck:string[]|null=null,reset=false){
+ const result=await rpc("promo_autolink_sales",{p_keys:keys,p_recheck:recheck,p_reset_manual:reset});
+ if(result.linked||result.reset)await audit(actor,"Vinculación automática",result.linked+" folios vinculados; "+result.reset+" revisados");
+ return result;
+}
 const ruleId=(k:string)=>k==="seller"?2:1;
 const rule=async(k:string)=> (await db("promo_rules?id=eq."+ruleId(k)))[0];
 const audit=(a:string,action:string,detail:string)=>db("promo_audit","POST",{actor:a,action,detail});
@@ -136,7 +142,7 @@ Deno.serve(async req=>{
   const name=str(d.name,100);need(name.length>=2&&typeof d.active==="boolean","Ingresa el nombre del asesor y su estado.");
   if(d.id){need(uuid(d.id),"Asesor inválido.");need((await db("promo_advisors?id=eq."+eq(d.id),"PATCH",{name,active:d.active})).length,"No se encontró el asesor.");}
   else await db("promo_advisors","POST",{name,active:d.active});
-  await audit(actor,"Asesor actualizado",name);return json({ok:true});
+  await audit(actor,"Asesor actualizado",name);const auto=await autoLink(actor);return json({ok:true,auto_linked:auto.linked});
  }
  if(action==="group"){
   const name=str(d.name,100);need(name.length>=1&&typeof d.active==="boolean","Ingresa el nombre del grupo y su estado.");
@@ -162,7 +168,7 @@ Deno.serve(async req=>{
    const [a,g,selfie,ine]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(advisor)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(advisor)+"&id=eq."+eq(group)),db("promo_selfies?select=person_id&person_id=eq."+eq(d.id)),db("promo_identity_documents?select=person_id&person_id=eq."+eq(d.id))]);
    need(a.length&&g.length,"No se puede autorizar sin un asesor y grupo activos.");need(selfie.length&&ine.length,"El expediente debe incluir la selfie y ambos lados de la INE.");
   }
-  await db("promo_people?id=eq."+eq(d.id),"PATCH",assignment);if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);return json({ok:true})
+  await db("promo_people?id=eq."+eq(d.id),"PATCH",assignment);if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);const auto=d.status==="active"?await autoLink(actor):{linked:0};return json({ok:true,auto_linked:auto.linked})
  }
  if(action==="rules"){
   const k=kind(d.kind),bronze=number(d.bronze),silver=number(d.silver),gold=number(d.gold);need(bronze<silver&&silver<gold,"Las metas deben aumentar: Bronce, Plata y Oro.");
@@ -184,6 +190,11 @@ Deno.serve(async req=>{
   const count=await rpc("promo_link_sales",{p_keys:keys,p_person:d.person_id||null});
   await audit(actor,"Vinculación de ventas",count+" folios → "+(d.person_id||"sin asignar"));return json({ok:true,count})
  }
+ if(action==="auto_link"||action==="reset_auto_link"){
+  const reset=action==="reset_auto_link",keys=reset&&Array.isArray(d.keys)?d.keys:null;
+  if(reset)need(keys&&keys.length>0&&keys.length<=200&&keys.every((k:unknown)=>typeof k==="string"&&k.length<=250)&&new Set(keys).size===keys.length,"Selecciona de 1 a 200 folios distintos.");
+  const result=await autoLink(actor,keys,null,reset);return json({ok:true,...result});
+ }
  if(action==="sync"){
   const st=String(d.sicar_token??"");need(st,"Inicia sesión en Cobranza.");
   const u=await get(SICAR,SK,st,"/auth/v1/user");
@@ -193,12 +204,14 @@ Deno.serve(async req=>{
    all("ventas?select=id,fecha,folio,cliente_nombre,monto,id_asesor,id_grupo_importacion,creado_en,cancelada_el,cobranzas(monto_neto,es_dev_todo,id_grupo)&fecha=gte."+from+"&fecha=lte."+to+"&order=id",SICAR,SK,st),
    all("asesores?select=id,nombre&order=id",SICAR,SK,st),
    all("grupos?select=id,nombre&order=id",SICAR,SK,st),
-   all("promo_sales?select=source_key,source_id,sale_date,folio,source_created_at&order=source_key")
+   all("promo_sales?select=source_key,source_id,sale_date,folio,source_created_at,customer,source_advisor_name,assignment_method&order=source_key")
   ]);
   const mapped=mapSicarSales(rows,advisors,groups,previous);
-  const known=new Set(previous.map(x=>x.source_key));const inserted=mapped.filter(x=>!known.has(x.source_key)).length;
+  const known=new Map(previous.map(x=>[x.source_key,x]));const inserted=mapped.filter(x=>!known.has(x.source_key)).length;
+  const changed=mapped.filter(x=>{const old=known.get(x.source_key);return old?.assignment_method==="automatic"&&(matchName(old.customer)!==matchName(x.customer)||matchName(old.source_advisor_name)!==matchName(x.source_advisor_name))}).map(x=>x.source_key);
   for(let i=0;i<mapped.length;i+=200)await db("promo_sales?on_conflict=source_key","POST",mapped.slice(i,i+200),"resolution=merge-duplicates,return=minimal");
-  await audit(actor,"Sincronización SICAR",mapped.length+" folios ("+inserted+" nuevos, "+(mapped.length-inserted)+" actualizados; "+from+" a "+to+")");return json({ok:true,count:mapped.length,inserted,updated:mapped.length-inserted,cancelled:mapped.filter(x=>x.cancelled).length})
+  const auto=await autoLink(actor,null,changed,false);
+  await audit(actor,"Sincronización SICAR",mapped.length+" folios ("+inserted+" nuevos, "+(mapped.length-inserted)+" actualizados, "+auto.linked+" vinculados automáticamente; "+from+" a "+to+")");return json({ok:true,count:mapped.length,inserted,updated:mapped.length-inserted,cancelled:mapped.filter(x=>x.cancelled).length,auto_linked:auto.linked})
  }
  throw new Failure("Acción desconocida.",404)
  }catch(e){if(e instanceof Failure)return json({error:e.message},e.status);console.error("Error de portal",e instanceof Error?e.name:"unknown");return json({error:"No se pudo completar la solicitud."},500)}
