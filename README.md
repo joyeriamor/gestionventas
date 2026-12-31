@@ -13,3 +13,9 @@ Registro con INE obligatorio: frente y reverso capturados desde la cámara trase
 
 ### Registro guiado
 El registro consta de cuatro pasos: INE (frente y reverso), revisión de datos autocompletados mediante OCR local, tipo de integrante/asesor/grupo y credenciales, y selfie frontal con consentimiento. Al completar ambas capturas y la lectura, avanza al formulario de revisión; permite corregir campos o regresar a escanear. Todos los requisitos del registro se conservan.
+
+
+### Operación completa
+El resumen administrativo guía la preparación del catálogo de asesores y grupos, las reglas independientes de vendedoras/promotoras, los regalos y la primera sincronización. Los expedientes nuevos quedan pendientes; para autorizar se comprueba que existan ambas fotos de la INE, la selfie y un asesor/grupo activo. El CURP es único para los dos tipos de participante. La sincronización desde SICAR, autenticada como administrador de Cobranza, es de solo lectura: identifica cada venta mediante su ID y fecha de creación, conserva las vinculaciones al actualizar, y añade los nombres de asesor y grupo de origen. La vinculación masiva es transaccional (máximo 200 folios). Las ventas canceladas o completamente devueltas no se acreditan. Cada participante puede actualizar su portal, consultar su nivel y visualizar la acreditación de sus folios. El administrador autoriza solicitudes de regalos y registra la entrega o rechazo.
+
+Verificación: pruebas de registro móvil con datos sintéticos; pruebas de las funciones SQL de registro, autorización, categorías, cálculo, vinculación masiva, unicidad, premios e inventario mediante una subtransacción revertida. No quedan registros ficticios en la base de operación.

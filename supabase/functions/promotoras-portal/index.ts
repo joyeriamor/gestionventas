@@ -41,6 +41,17 @@ const ruleId=(k:string)=>k==="seller"?2:1;
 const rule=async(k:string)=> (await db("promo_rules?id=eq."+ruleId(k)))[0];
 const audit=(a:string,action:string,detail:string)=>db("promo_audit","POST",{actor:a,action,detail});
 const number=(x:unknown)=>{need(x!==""&&x!==null&&x!==undefined&&Number.isFinite(Number(x))&&Number(x)>=0,"Introduce una cantidad válida.");return Number(x)};
+// Source sale id + creation instant are stable even when its date or folio is corrected.
+// Existing legacy keys are kept when the previous identity matches exactly.
+function mapSicarSales(rows:any[],advisors:any[],groups:any[],previous:any[]){
+ const a=new Map(advisors.map(x=>[String(x.id),x.nombre])),g=new Map(groups.map(x=>[String(x.id),x.nombre]));
+ const instant=(x:unknown)=>{const t=new Date(String(x||""));return Number.isNaN(+t)?"":t.toISOString()};
+ const stable=new Map(previous.filter(x=>x.source_created_at).map(x=>[[x.source_id,instant(x.source_created_at)].join("|"),x.source_key]));
+ const legacy=new Map(previous.filter(x=>!x.source_created_at).map(x=>[[x.source_id,x.sale_date,x.folio].join("|"),x.source_key]));
+ const now=new Date().toISOString();
+ return rows.map(v=>{const c=Array.isArray(v.cobranzas)?v.cobranzas[0]:v.cobranzas,created=instant(v.creado_en),stableKey=[v.id,created].join("|"),legacyKey=[v.id,v.fecha,v.folio].join("|"),source_key=(created?stable.get(stableKey):undefined)||legacy.get(legacyKey)||(created?stableKey:legacyKey);
+  return {source_key,source_id:v.id,source_created_at:created||null,folio:v.folio,sale_date:v.fecha,customer:v.cliente_nombre,advisor_id:v.id_asesor,source_advisor_name:a.get(String(v.id_asesor))||"",source_group_name:g.get(String(c?.id_grupo??v.id_grupo_importacion))||"",gross:Number(v.monto),net:c?Number(c.monto_neto):null,cancelled:!!v.cancelada_el||!!c?.es_dev_todo,synced_at:now}})
+}
 Deno.serve(async req=>{
  if(req.method==="OPTIONS")return new Response(null,{headers:cors});
  if(req.method!=="POST")return json({error:"Método no permitido."},405);
@@ -72,8 +83,8 @@ Deno.serve(async req=>{
   need(/^[A-Z]{4}[0-9]{6}[A-Z]{6}[A-Z0-9][0-9]$/.test(curp),"Revisa el formato de tu CURP.");
   need(d.ine_consent===true,"Confirma los datos y la autorización de conservar las fotos de tu INE.");
   // Verify availability before accepting document bytes.
-  const [validA,validG,existing]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(d.advisor_id)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(d.advisor_id)+"&id=eq."+eq(d.group_id)),db("promo_people?select=id&username=eq."+eq(u))]);
-  need(validA.length&&validG.length,"Selecciona un asesor y grupo activos.");need(!existing.length,"El usuario ya existe.");
+  const [validA,validG,existing,existingIdentity]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(d.advisor_id)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(d.advisor_id)+"&id=eq."+eq(d.group_id)),db("promo_people?select=id&username=eq."+eq(u)),db("promo_identity_documents?select=person_id&curp=eq."+eq(curp))]);
+  need(validA.length&&validG.length,"Selecciona un asesor y grupo activos.");need(!existing.length&&!existingIdentity.length,"Ya existe un registro con estos datos. Comunícate con Administración.");
   const folder=crypto.randomUUID();let committed=false;
   try{
    await storeINE(folder+"/front.jpg",front);await storeINE(folder+"/back.jpg",back);
@@ -145,6 +156,12 @@ Deno.serve(async req=>{
     await audit(actor,"Asignación de equipo",String(d.id)+" → "+d.advisor_id+" / "+d.group_id);
    }
   }
+  if(d.status==="active"){
+   const advisor=assignment.advisor_id??p.advisor_id,group=assignment.group_id??p.group_id;
+   need(uuid(advisor)&&uuid(group),"Selecciona un asesor y grupo activos.");
+   const [a,g,selfie,ine]=await Promise.all([db("promo_advisors?select=id&active=eq.true&id=eq."+eq(advisor)),db("promo_groups?select=id&active=eq.true&advisor_id=eq."+eq(advisor)+"&id=eq."+eq(group)),db("promo_selfies?select=person_id&person_id=eq."+eq(d.id)),db("promo_identity_documents?select=person_id&person_id=eq."+eq(d.id))]);
+   need(a.length&&g.length,"No se puede autorizar sin un asesor y grupo activos.");need(selfie.length&&ine.length,"El expediente debe incluir la selfie y ambos lados de la INE.");
+  }
   await db("promo_people?id=eq."+eq(d.id),"PATCH",assignment);if(d.status==="disabled")await db("promo_sessions?person_id=eq."+eq(d.id),"DELETE");await audit(actor,"Estado de cuenta",String(d.id)+" → "+d.status);return json({ok:true})
  }
  if(action==="rules"){
@@ -162,20 +179,26 @@ Deno.serve(async req=>{
  }
  if(action==="reward_status"){await rpc("promo_reward_status",{p_reward:d.id,p_status:d.status});await audit(actor,"Entrega de recompensa",String(d.id)+" → "+d.status);return json({ok:true})}
  if(action==="link"){
-  const keys=Array.isArray(d.keys)?d.keys:[];need(keys.length>0&&keys.length<=200,"Selecciona de 1 a 200 ventas.");
-  if(d.person_id){const p=(await db("promo_people?select=id,status&id=eq."+eq(d.person_id)))[0];need(p?.status==="active","Selecciona una vendedora o promotora activa.")}
-  for(const k of keys)await db("promo_sales?source_key=eq."+eq(k),"PATCH",{person_id:d.person_id||null});
-  await audit(actor,"Vinculación de ventas",keys.length+" folios → "+(d.person_id||"sin asignar"));return json({ok:true})
+  const keys=Array.isArray(d.keys)?d.keys:[];need(keys.length>0&&keys.length<=200&&keys.every((k:unknown)=>typeof k==="string"&&k.length<=250)&&new Set(keys).size===keys.length,"Selecciona de 1 a 200 folios distintos.");
+  need(!d.person_id||uuid(d.person_id),"Cuenta inválida.");
+  const count=await rpc("promo_link_sales",{p_keys:keys,p_person:d.person_id||null});
+  await audit(actor,"Vinculación de ventas",count+" folios → "+(d.person_id||"sin asignar"));return json({ok:true,count})
  }
  if(action==="sync"){
   const st=String(d.sicar_token??"");need(st,"Inicia sesión en Cobranza.");
   const u=await get(SICAR,SK,st,"/auth/v1/user");
   const p=(await get(SICAR,SK,st,"/rest/v1/perfiles?select=rol,activo&id=eq."+eq(u.id)))[0];need(p?.activo&&p.rol==="admin","Se requiere un administrador de Cobranza.",403);
   const from=str(d.from,10),to=str(d.to,10);need(/^\d{4}-\d{2}-\d{2}$/.test(from)&&/^\d{4}-\d{2}-\d{2}$/.test(to)&&from<=to,"Selecciona fechas válidas.");
-  const rows=await all("ventas?select=id,fecha,folio,cliente_nombre,monto,id_asesor,cancelada_el,cobranzas(monto_neto,es_dev_todo)&fecha=gte."+from+"&fecha=lte."+to+"&order=id",SICAR,SK,st);
-  const mapped=rows.map(v=>{const c=Array.isArray(v.cobranzas)?v.cobranzas[0]:v.cobranzas;return {source_key:[v.id,v.fecha,v.folio].join("|"),source_id:v.id,folio:v.folio,sale_date:v.fecha,customer:v.cliente_nombre,advisor_id:v.id_asesor,gross:Number(v.monto),net:c?Number(c.monto_neto):null,cancelled:!!v.cancelada_el||!!c?.es_dev_todo,synced_at:new Date().toISOString()}});
+  const [rows,advisors,groups,previous]=await Promise.all([
+   all("ventas?select=id,fecha,folio,cliente_nombre,monto,id_asesor,id_grupo_importacion,creado_en,cancelada_el,cobranzas(monto_neto,es_dev_todo,id_grupo)&fecha=gte."+from+"&fecha=lte."+to+"&order=id",SICAR,SK,st),
+   all("asesores?select=id,nombre&order=id",SICAR,SK,st),
+   all("grupos?select=id,nombre&order=id",SICAR,SK,st),
+   all("promo_sales?select=source_key,source_id,sale_date,folio,source_created_at&order=source_key")
+  ]);
+  const mapped=mapSicarSales(rows,advisors,groups,previous);
+  const known=new Set(previous.map(x=>x.source_key));const inserted=mapped.filter(x=>!known.has(x.source_key)).length;
   for(let i=0;i<mapped.length;i+=200)await db("promo_sales?on_conflict=source_key","POST",mapped.slice(i,i+200),"resolution=merge-duplicates,return=minimal");
-  await audit(actor,"Sincronización SICAR",mapped.length+" folios ("+from+" a "+to+")");return json({ok:true,count:mapped.length})
+  await audit(actor,"Sincronización SICAR",mapped.length+" folios ("+inserted+" nuevos, "+(mapped.length-inserted)+" actualizados; "+from+" a "+to+")");return json({ok:true,count:mapped.length,inserted,updated:mapped.length-inserted,cancelled:mapped.filter(x=>x.cancelled).length})
  }
  throw new Failure("Acción desconocida.",404)
  }catch(e){if(e instanceof Failure)return json({error:e.message},e.status);console.error("Error de portal",e instanceof Error?e.name:"unknown");return json({error:"No se pudo completar la solicitud."},500)}
